@@ -93,9 +93,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          bash src/.github/scripts/more_swap.sh # wie Octos eigene Prüfung, sonst reicht der Speicher nicht
           docker run --rm -v "$PWD/src:/src" -w /src -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 "$RUST_IMAGE" sh -c '
             apt-get update -qq && apt-get install -y -qq ffmpeg libchromaprint-tools >/dev/null
-            cargo test --locked -p octo --lib services::family:: 2>&1 | tail -25 > /src/test.log; cat /src/test.log'
+            cargo test --locked -j 2 -p octo --lib services::family:: 2>&1 | tail -25 > /src/test.log; cat /src/test.log'
           grep -q "a_shared_song_is_in_a_members_scope" -r src/crates/octo/src/services/family/library_index.rs
           grep -qE "^test result: ok\. [1-9]" src/test.log
           sudo rm -rf src/target
