@@ -1,0 +1,144 @@
+# Octo mit der Korrektur aus PR 270 von winters27/octo als Docker-Image, zu jedem neuen Octo-Release.
+#
+# Ablauf: neuestes Release holen -> Korrektur darauflegen -> Family-Tests -> Server bauen -> auf das offizielle
+# Release-Image legen -> Start-Test -> veröffentlichen als ghcr.io/trident6355/octo:<version>-herz und :herz.
+# Konflikt, roter Test oder misslungener Start: nichts wird veröffentlicht, der Lauf schlägt fehl.
+# Steckt die Korrektur schon im Release, wird das offizielle Image unverändert als :herz veröffentlicht, und der
+# Lauf schlägt genau einmal fehl, damit GitHub meldet: zurück zum offiziellen Image.
+name: Octo mit Herz-Korrektur bauen
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Auch bauen, wenn das Image schon existiert
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+  actions: write # nur für "Zeitplan aktiv halten"
+
+concurrency:
+  group: herz-image
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: winters27/octo
+  PR: "270"
+  IMAGE: ghcr.io/trident6355/octo
+  RUST_IMAGE: rust:1.99-bookworm # wie im Dockerfile von Octo, sonst passt die glibc nicht
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Release bestimmen
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          # Die Releases der Apps heißen desktop-v… und android-v…, die des Servers nur nach dem Datum.
+          v=$(gh release list --repo "$UPSTREAM" --exclude-drafts --exclude-pre-releases --limit 50 --json tagName \
+            --jq '[.[].tagName | select(test("^[0-9]{4}[.][0-9]{1,2}[.][0-9]{1,2}([.][0-9]+)?$"))][0]')
+          [ -n "$v" ] && [ "$v" != null ] || { echo "::error::Kein Server-Release gefunden"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+          if [ "$FORCE" != true ] && docker manifest inspect "$IMAGE:$v-herz" >/dev/null 2>&1; then
+            echo "$IMAGE:$v-herz gibt es schon, nichts zu tun."
+            echo "todo=nichts" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          read -r merged state sha < <(gh api "repos/$UPSTREAM/pulls/$PR" --jq '"\(.merged) \(.state) \(.merge_commit_sha)"')
+          if [ "$merged" = true ]; then
+            vergleich=$(gh api "repos/$UPSTREAM/compare/$sha...$v" --jq .status)
+            case "$vergleich" in
+              ahead|identical) echo "todo=original" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            esac
+          elif [ "$state" = closed ]; then
+            echo "::error::PR $PR wurde ohne Übernahme geschlossen. Prüfen, ob der Entwickler es selbst gelöst hat."; exit 1
+          fi
+          echo "todo=bauen" >> "$GITHUB_OUTPUT"
+
+      - name: Korrektur ist im Original
+        if: steps.plan.outputs.todo == 'original'
+        env:
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$IMAGE:$V-herz" -t "$IMAGE:herz" "ghcr.io/$UPSTREAM:$V"
+          echo "::error::Die Korrektur steckt in Octo $V: zurück zu ghcr.io/$UPSTREAM:$V"; exit 1
+
+      - name: Release und Korrektur zusammenführen
+        if: steps.plan.outputs.todo == 'bauen'
+        env:
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          git clone -q --branch "$V" "https://github.com/$UPSTREAM.git" src
+          cd src
+          git config user.name "herz-image"
+          git config user.email "herz-image@users.noreply.github.com"
+          git fetch -q origin main "pull/$PR/head:korrektur"
+          git cherry-pick "$(git merge-base origin/main korrektur)..korrektur"
+          git log --oneline "$V..HEAD"
+
+      - name: Tests (Family)
+        if: steps.plan.outputs.todo == 'bauen'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          docker run --rm -v "$PWD/src:/src" -w /src -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 "$RUST_IMAGE" sh -c '
+            apt-get update -qq && apt-get install -y -qq ffmpeg libchromaprint-tools >/dev/null
+            cargo test --locked -p octo --lib services::family:: 2>&1 | tail -25 > /src/test.log; cat /src/test.log'
+          grep -q "a_shared_song_is_in_a_members_scope" -r src/crates/octo/src/services/family/library_index.rs
+          grep -qE "^test result: ok\. [1-9]" src/test.log
+          sudo rm -rf src/target
+
+      - name: Server bauen
+        if: steps.plan.outputs.todo == 'bauen'
+        run: |
+          docker run --rm -v "$PWD/src:/src" -w /src -e CARGO_INCREMENTAL=0 "$RUST_IMAGE" \
+            cargo build --release --locked --package octo --bin octo
+
+      - name: Image bauen und testen
+        if: steps.plan.outputs.todo == 'bauen'
+        env:
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir ctx && cp src/target/release/octo ctx/
+          cat > ctx/Dockerfile <<EOF
+          FROM ghcr.io/$UPSTREAM:$V
+          COPY --chmod=755 octo /app/octo
+          LABEL org.opencontainers.image.source="https://github.com/Trident6355/octo" \
+                org.opencontainers.image.description="Octo $V mit der Korrektur aus PR $PR" \
+                org.opencontainers.image.version="$V-herz"
+          EOF
+          docker build -q -t "$IMAGE:$V-herz" ctx
+          docker run -d --name smoke -e Server__Mode=Octo -p 8080:8080 "$IMAGE:$V-herz"
+          for i in $(seq 1 60); do curl -fs -o /dev/null http://127.0.0.1:8080/player/ && ok=1 && break; sleep 2; done
+          [ "${ok:-}" = 1 ] || { docker logs smoke | tail -50; echo "::error::Start-Test fehlgeschlagen"; exit 1; }
+          docker rm -f smoke >/dev/null
+
+      - name: Veröffentlichen
+        if: steps.plan.outputs.todo == 'bauen'
+        env:
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker tag "$IMAGE:$V-herz" "$IMAGE:herz"
+          docker push -q "$IMAGE:$V-herz"
+          docker push -q "$IMAGE:herz"
+          echo "### Veröffentlicht: \`$IMAGE:$V-herz\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Zeitplan aktiv halten
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/herz-image.yml/enable" || true
